@@ -200,6 +200,9 @@ chrome.runtime.onConnect.addListener((port) => {
               activeCodec: '',
               obsBitrateKbps: 0,
               obsFps: 0,
+              obsSentWidth: 0,
+              obsSentHeight: 0,
+              obsQualityLimit: 'none',
             },
           } satisfies ExtensionMessage);
         });
@@ -270,6 +273,9 @@ chrome.tabs.onRemoved.addListener((closedTabId) => {
         activeCodec: '',
         obsBitrateKbps: 0,
         obsFps: 0,
+        obsSentWidth: 0,
+        obsSentHeight: 0,
+        obsQualityLimit: 'none',
       },
     });
   }

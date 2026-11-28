@@ -32,8 +32,10 @@ describe('receiverTemplate', () => {
     expect(html).not.toContain('my-secret</script>');
     expect(html).toContain('\\u003c/script\\u003e');
 
-    // Verify 2-slot freeze-frame ad-gate buffer and OBS WebSocket signaling hooks exist.
-    expect(html).toContain('captureCleanSlot');
+    // Verify async createImageBitmap freeze-frame buffer, display:none hidden canvas, and pacing.
+    expect(html).toContain('createImageBitmap');
+    expect(html).toContain('#freeze.hidden{display:none}');
+    expect(html).toContain('jitterBufferTarget');
     expect(html).toContain('applyAdGate');
     expect(html).toContain('BroadcastCustomEvent');
   });
@@ -78,6 +80,7 @@ describe('receiverTemplate', () => {
       password: 'p@ss&word',
       channelId: 'vr-123',
       showIdleFrame: false,
+      adFreezeEnabled: true,
     });
   });
 });

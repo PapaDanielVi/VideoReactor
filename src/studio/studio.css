@@ -231,6 +231,27 @@ body {
   backdrop-filter: blur(6px);
 }
 
+.stat-chip.warn {
+  border-color: rgba(245, 158, 11, 0.65);
+  color: #fde68a;
+  background: rgba(32, 22, 8, 0.86);
+}
+
+.stat-chip.ok {
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #bbf7d0;
+}
+
+.keepalive-sink {
+  position: fixed;
+  width: 2px;
+  height: 2px;
+  opacity: 0.001;
+  pointer-events: none;
+  bottom: 0;
+  right: 0;
+}
+
 .preview-toggle-btn {
   position: absolute;
   top: 10px;

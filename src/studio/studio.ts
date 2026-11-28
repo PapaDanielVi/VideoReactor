@@ -42,13 +42,16 @@ const pillObsEl = document.getElementById('pill-obs') as HTMLSpanElement;
 const pillStreamEl = document.getElementById('pill-stream') as HTMLSpanElement;
 
 const previewVideo = document.getElementById('preview-video') as HTMLVideoElement;
+const keepAliveVideo = document.getElementById('keepalive-video') as HTMLVideoElement;
 const previewPlaceholder = document.getElementById('preview-placeholder') as HTMLDivElement;
 const placeholderTitle = document.getElementById('placeholder-title') as HTMLDivElement;
 const placeholderSub = document.getElementById('placeholder-sub') as HTMLDivElement;
-const statResEl = document.getElementById('stat-res') as HTMLSpanElement;
+const statYtResEl = document.getElementById('stat-yt-res') as HTMLSpanElement;
+const statObsResEl = document.getElementById('stat-obs-res') as HTMLSpanElement;
 const statFpsEl = document.getElementById('stat-fps') as HTMLSpanElement;
 const statCodecEl = document.getElementById('stat-codec') as HTMLSpanElement;
 const statBitrateEl = document.getElementById('stat-bitrate') as HTMLSpanElement;
+const statLimitEl = document.getElementById('stat-limit') as HTMLSpanElement;
 const pausePreviewBtn = document.getElementById('pause-preview-btn') as HTMLButtonElement;
 
 const adBannerEl = document.getElementById('ad-banner') as HTMLDivElement;
@@ -104,6 +107,9 @@ const muteLocalAdsCheck = document.getElementById('mute-local-ads-check') as HTM
 
 const codecSelect = document.getElementById('codec-select') as HTMLSelectElement;
 const bitrateSelect = document.getElementById('bitrate-select') as HTMLSelectElement;
+const autoPausePreviewCheck = document.getElementById(
+  'auto-pause-preview-check'
+) as HTMLInputElement;
 const receiverModeSelect = document.getElementById('receiver-mode-select') as HTMLSelectElement;
 const localFileBox = document.getElementById('local-file-box') as HTMLDivElement;
 const localPathInput = document.getElementById('local-path-input') as HTMLInputElement;
@@ -186,6 +192,7 @@ function getCurrentReceiverConfig(): ReceiverConfig {
     password: settings.obsPassword,
     channelId: settings.channelId,
     showIdleFrame: settings.showIdleFrame,
+    adFreezeEnabled: settings.adMode === 'freeze',
   };
 }
 
@@ -249,14 +256,17 @@ async function startKeepAliveCapture(): Promise<void> {
           maxWidth: 160,
           minHeight: 90,
           maxHeight: 90,
-          minFrameRate: 1,
-          maxFrameRate: 1,
+          minFrameRate: 30,
+          maxFrameRate: 60,
         },
       },
     } as unknown as MediaStreamConstraints;
 
     keepAliveStream = await navigator.mediaDevices.getUserMedia(constraints);
-    pillKeepAliveEl.textContent = 'Keep-Alive: Active';
+    // Attach to a muted hidden <video> sink so Chromium pumps full frame rate for the background tab.
+    keepAliveVideo.srcObject = keepAliveStream;
+    keepAliveVideo.play().catch(() => {});
+    pillKeepAliveEl.textContent = 'Keep-Alive: 60fps';
     pillKeepAliveEl.className = 'pill pill-ok';
   } catch {
     pillKeepAliveEl.textContent = 'Keep-Alive: Inactive';
@@ -547,11 +557,11 @@ async function provisionObsSceneAndSource(): Promise<boolean> {
 
     const targetWidth =
       settings.matchNativeResolution && lastPlayerState?.videoWidth
-        ? lastPlayerState.videoWidth
+        ? Math.max(obsCanvas.baseWidth, lastPlayerState.videoWidth)
         : obsCanvas.baseWidth;
     const targetHeight =
       settings.matchNativeResolution && lastPlayerState?.videoHeight
-        ? lastPlayerState.videoHeight
+        ? Math.max(obsCanvas.baseHeight, lastPlayerState.videoHeight)
         : obsCanvas.baseHeight;
 
     const browserSettings = buildBrowserSourceSettings(targetWidth, targetHeight);
@@ -610,16 +620,28 @@ async function syncObsSourceResolution(width: number, height: number): Promise<v
     return;
   }
 
-  if (width === lastSyncedSourceWidth && height === lastSyncedSourceHeight) {
+  // Only resize the Browser Source if the video exceeds current viewport or flips orientation
+  // (avoids triggering mid-stream CEF viewport resets during initial YouTube ABR ramp-up).
+  const currentVertical = isVerticalVideo(lastSyncedSourceWidth, lastSyncedSourceHeight);
+  const nextVertical = isVerticalVideo(width, height);
+  const orientationChanged = lastSyncedSourceWidth > 0 && currentVertical !== nextVertical;
+  const needsLargerViewport = width > lastSyncedSourceWidth || height > lastSyncedSourceHeight;
+
+  if (!orientationChanged && !needsLargerViewport) {
     return;
   }
 
-  lastSyncedSourceWidth = width;
-  lastSyncedSourceHeight = height;
+  const nextWidth = orientationChanged ? width : Math.max(lastSyncedSourceWidth, width);
+  const nextHeight = orientationChanged ? height : Math.max(lastSyncedSourceHeight, height);
+  lastSyncedSourceWidth = nextWidth;
+  lastSyncedSourceHeight = nextHeight;
 
   try {
-    // overlay: true resizes the CEF browser viewport without reloading the receiver page.
-    await obsClient.setInputSettings(provisionedSourceName, { width, height }, true);
+    await obsClient.setInputSettings(
+      provisionedSourceName,
+      { width: nextWidth, height: nextHeight },
+      true
+    );
     await applyLayoutPreset(activeLayout, false);
   } catch {
     // Ignore transient OBS errors.
@@ -655,6 +677,23 @@ async function applyLayoutPreset(preset: LayoutPresetId, persist = true): Promis
   }
 }
 
+function setPreviewPausedState(paused: boolean, reasonTitle?: string): void {
+  if (previewPaused === paused) return;
+  previewPaused = paused;
+  pausePreviewBtn.textContent = previewPaused ? 'Resume Preview' : 'Pause Preview';
+  sendPlayerCommand({ type: 'setPreviewPaused', paused: previewPaused });
+  if (previewPaused) {
+    resetPreviewPeer();
+    placeholderTitle.textContent = reasonTitle ?? 'Preview paused (low overhead mode)';
+    placeholderSub.textContent =
+      '100% of Chrome video encoder headroom is dedicated to OBS. Click "Resume Preview" anytime.';
+    previewPlaceholder.classList.remove('hidden');
+  } else {
+    placeholderTitle.textContent = 'Resuming preview...';
+    placeholderSub.textContent = '';
+  }
+}
+
 async function startObsStreaming(): Promise<void> {
   if (!obsClient.isConnected || !ytTabId) return;
 
@@ -667,6 +706,10 @@ async function startObsStreaming(): Promise<void> {
   updateObsUiControls();
   setObsLog('Starting direct localhost WebRTC feed to OBS...');
 
+  if (settings.autoPausePreviewWhenLive) {
+    setPreviewPausedState(true, 'Preview auto-paused while OBS is live');
+  }
+
   postPort({
     kind: 'START_OBS_STREAM',
     targetTabId: ytTabId,
@@ -675,6 +718,11 @@ async function startObsStreaming(): Promise<void> {
     adMode: settings.adMode,
     autoSkipAds: settings.autoSkipAds,
     muteLocalDuringAds: settings.muteLocalDuringAds,
+  });
+
+  await broadcastToReceiver({
+    type: 'config',
+    adFreezeEnabled: settings.adMode === 'freeze',
   });
 
   if (!receiverReady) {
@@ -690,6 +738,9 @@ async function stopObsStreaming(): Promise<void> {
     targetTabId: ytTabId,
   });
   await broadcastToReceiver({ type: 'stop' });
+  if (settings.autoPausePreviewWhenLive && previewPaused) {
+    setPreviewPausedState(false);
+  }
   setObsLog('Stopped OBS stream.');
 }
 
@@ -830,15 +881,36 @@ function updatePlayerUi(state: PlayerStateSnapshot): void {
 
   renderQualityDropdown(state);
 
-  // Telemetry chips
-  statResEl.textContent =
+  // Telemetry chips (YouTube native vs actual WebRTC encoded resolution + limit reason)
+  statYtResEl.textContent =
     state.videoWidth > 0 && state.videoHeight > 0
-      ? `${state.videoWidth}x${state.videoHeight}`
-      : '--';
+      ? `YT: ${state.videoWidth}x${state.videoHeight}`
+      : 'YT: --';
+
+  if (state.obsSentWidth > 0 && state.obsSentHeight > 0) {
+    statObsResEl.textContent = `OBS: ${state.obsSentWidth}x${state.obsSentHeight}`;
+    const downscaled =
+      state.videoWidth > 0 &&
+      (state.obsSentWidth < state.videoWidth || state.obsSentHeight < state.videoHeight);
+    statObsResEl.className = downscaled ? 'stat-chip warn' : 'stat-chip ok';
+  } else {
+    statObsResEl.textContent = 'OBS: --';
+    statObsResEl.className = 'stat-chip';
+  }
+
   statFpsEl.textContent = state.obsFps > 0 ? `${state.obsFps} fps` : '-- fps';
   statCodecEl.textContent = state.activeCodec || settings.codecPreference.toUpperCase();
   statBitrateEl.textContent =
     state.obsBitrateKbps > 0 ? `${(state.obsBitrateKbps / 1000).toFixed(1)} Mbps` : '-- Mbps';
+
+  const limit = state.obsQualityLimit || 'none';
+  if (state.obsStreamState === 'connected') {
+    statLimitEl.textContent = `Limit: ${limit}`;
+    statLimitEl.className = limit !== 'none' ? 'stat-chip warn' : 'stat-chip ok';
+  } else {
+    statLimitEl.textContent = 'Limit: --';
+    statLimitEl.className = 'stat-chip';
+  }
 
   // Stream status pill
   const isLive = state.obsStreamState === 'connected';
@@ -982,17 +1054,16 @@ function bindUiEvents(): void {
   });
 
   pausePreviewBtn.addEventListener('click', () => {
-    previewPaused = !previewPaused;
-    pausePreviewBtn.textContent = previewPaused ? 'Resume Preview' : 'Pause Preview';
-    sendPlayerCommand({ type: 'setPreviewPaused', paused: previewPaused });
-    if (previewPaused) {
-      resetPreviewPeer();
-      placeholderTitle.textContent = 'Preview paused (low overhead mode)';
-      placeholderSub.textContent = 'OBS continues receiving full native video quality.';
-      previewPlaceholder.classList.remove('hidden');
-    } else {
-      placeholderTitle.textContent = 'Resuming preview...';
-      placeholderSub.textContent = '';
+    setPreviewPausedState(!previewPaused);
+  });
+
+  autoPausePreviewCheck.addEventListener('change', async () => {
+    settings = await saveSettings({ autoPausePreviewWhenLive: autoPausePreviewCheck.checked });
+    if (obsStreamRequested) {
+      setPreviewPausedState(
+        settings.autoPausePreviewWhenLive,
+        'Preview auto-paused while OBS is live'
+      );
     }
   });
 
@@ -1056,6 +1127,10 @@ function bindUiEvents(): void {
     settings = await saveSettings({ adMode: mode, autoSkipAds, muteLocalDuringAds });
     adGate.setMode(mode);
     sendPlayerCommand({ type: 'setAdOptions', mode, autoSkipAds, muteLocalDuringAds });
+    broadcastToReceiver({
+      type: 'config',
+      adFreezeEnabled: mode === 'freeze',
+    }).catch(() => {});
   };
   adModeSelect.addEventListener('change', () => {
     pushAdOptions().catch(() => {});
@@ -1151,6 +1226,7 @@ async function init(): Promise<void> {
   muteLocalAdsCheck.checked = settings.muteLocalDuringAds;
   codecSelect.value = settings.codecPreference;
   bitrateSelect.value = String(settings.maxBitrateOverrideKbps);
+  autoPausePreviewCheck.checked = settings.autoPausePreviewWhenLive;
   receiverModeSelect.value = settings.receiverMode;
   localPathInput.value = settings.localReceiverPath;
   customUrlInput.value = settings.customReceiverUrl;
@@ -1247,6 +1323,7 @@ window.addEventListener('beforeunload', () => {
   if (keepAliveStream) {
     keepAliveStream.getTracks().forEach((t) => t.stop());
     keepAliveStream = null;
+    keepAliveVideo.srcObject = null;
   }
   if (obsStreamRequested) {
     broadcastToReceiver({ type: 'stop' }).catch(() => {});

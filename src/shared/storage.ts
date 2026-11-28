@@ -23,6 +23,7 @@ export interface StoredSettings {
   codecPreference: VideoCodecPreference;
   maxBitrateOverrideKbps: number; // 0 = auto scale to YouTube resolution
   matchNativeResolution: boolean;
+  autoPausePreviewWhenLive: boolean;
 }
 
 const STORAGE_KEY = 'videoreactor_settings_v1';
@@ -58,6 +59,7 @@ export const DEFAULT_SETTINGS: StoredSettings = {
   codecPreference: 'h264',
   maxBitrateOverrideKbps: 0,
   matchNativeResolution: true,
+  autoPausePreviewWhenLive: true,
 };
 
 export async function loadSettings(): Promise<StoredSettings> {

@@ -5,6 +5,7 @@ export interface ReceiverConfig {
   password: string;
   channelId: string;
   showIdleFrame?: boolean;
+  adFreezeEnabled?: boolean;
 }
 
 /**
@@ -22,8 +23,9 @@ function safeInlineJson(value: unknown): string {
 /**
  * Generates a self-contained HTML page for the OBS Browser Source.
  * Includes prime-derived pure-JS SHA-256 (works without crypto.subtle),
- * an OBS WebSocket v5 signaling client, a receive-only WebRTC peer, and
- * a 2-slot freeze-frame canvas buffer for glitch-free ad gating.
+ * an OBS WebSocket v5 signaling client, a receive-only WebRTC peer with
+ * jitter-buffer frame pacing, and a zero-stall async createImageBitmap
+ * 2-slot freeze buffer that never touches 2D canvas during normal playback.
  */
 export function buildReceiverHtml(config: ReceiverConfig): string {
   const embeddedConfig = safeInlineJson({
@@ -31,6 +33,7 @@ export function buildReceiverHtml(config: ReceiverConfig): string {
     password: config.password,
     channelId: config.channelId,
     showIdleFrame: Boolean(config.showIdleFrame),
+    adFreezeEnabled: config.adFreezeEnabled !== false,
   });
 
   return `<!doctype html>
@@ -42,7 +45,8 @@ export function buildReceiverHtml(config: ReceiverConfig): string {
 html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent}
 #stage{position:relative;width:100%;height:100%;background:transparent}
 #v,#freeze{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
-#v.hidden,#freeze.hidden{opacity:0;pointer-events:none}
+#v.hidden{opacity:0;pointer-events:none}
+#freeze.hidden{display:none}
 #idle{position:absolute;inset:0;display:none;align-items:center;justify-content:center;border:3px dashed rgba(255,62,85,0.75);box-sizing:border-box;color:#f8fafc;font:600 24px/1.3 system-ui,sans-serif;background:rgba(15,17,24,0.55)}
 #idle.show{display:flex}
 </style>
@@ -66,6 +70,7 @@ if(location.hash&&location.hash.indexOf("cfg=")!==-1){
       CFG.password=typeof parsed.password==="string"?parsed.password:CFG.password;
       CFG.channelId=parsed.channelId||CFG.channelId;
       if(typeof parsed.showIdleFrame==="boolean")CFG.showIdleFrame=parsed.showIdleFrame;
+      if(typeof parsed.adFreezeEnabled==="boolean")CFG.adFreezeEnabled=parsed.adFreezeEnabled;
     }
   }catch(_){}
 }
@@ -131,23 +136,26 @@ function sha256B64(str){
 
 var videoEl=document.getElementById("v");
 var freezeEl=document.getElementById("freeze");
-var freezeCtx=freezeEl.getContext("2d");
+var freezeCtx=null;
 var idleEl=document.getElementById("idle");
 
-// 2-slot ring buffer of clean frames (~500ms apart) so freeze never shows ad frame 1.
-var slotA=document.createElement("canvas");
-var slotB=document.createElement("canvas");
-var slotCtxA=slotA.getContext("2d");
-var slotCtxB=slotB.getContext("2d");
-var writeSlot=0,hasCleanFrame=false,hasSecondFrame=false;
+// Async GPU-resident 2-slot ImageBitmap buffer (never calls 2D drawImage during normal playback).
+var bmpA=null,bmpB=null,writeSlot=0,capturingBmp=false;
+var adFreezeEnabled=CFG.adFreezeEnabled!==false;
 var adGateActive=false,adGateMode="freeze",hasLiveVideo=false;
+
+function clearCleanSlots(){
+  if(bmpA){try{bmpA.close();}catch(_){} bmpA=null;}
+  if(bmpB){try{bmpB.close();}catch(_){} bmpB=null;}
+  writeSlot=0;
+}
 
 function updateVisibility(){
   if(adGateActive){
     videoEl.muted=true;
     videoEl.classList.add("hidden");
     idleEl.classList.remove("show");
-    if(adGateMode==="freeze"&&hasCleanFrame){
+    if(adGateMode==="freeze"&&(bmpA||bmpB)){
       freezeEl.classList.remove("hidden");
     }else{
       freezeEl.classList.add("hidden");
@@ -167,33 +175,40 @@ function updateVisibility(){
 }
 
 function captureCleanSlot(){
-  if(adGateActive||!hasLiveVideo||videoEl.readyState<2)return;
-  var vw=videoEl.videoWidth,vh=videoEl.videoHeight;
-  if(!vw||!vh)return;
-  var target=writeSlot===0?slotA:slotB;
-  var ctx=writeSlot===0?slotCtxA:slotCtxB;
-  if(target.width!==vw||target.height!==vh){target.width=vw;target.height=vh;}
-  try{
-    ctx.drawImage(videoEl,0,0,vw,vh);
-    if(hasCleanFrame)hasSecondFrame=true;
-    hasCleanFrame=true;
-    writeSlot=writeSlot===0?1:0;
-  }catch(_){}
+  if(!adFreezeEnabled||adGateActive||!hasLiveVideo||capturingBmp||videoEl.readyState<2)return;
+  if(!videoEl.videoWidth||!videoEl.videoHeight||typeof createImageBitmap!=="function")return;
+  capturingBmp=true;
+  createImageBitmap(videoEl).then(function(bmp){
+    capturingBmp=false;
+    if(adGateActive||!hasLiveVideo){try{bmp.close();}catch(_){} return;}
+    if(writeSlot===0){
+      if(bmpA){try{bmpA.close();}catch(_){}}
+      bmpA=bmp;
+      writeSlot=1;
+    }else{
+      if(bmpB){try{bmpB.close();}catch(_){}}
+      bmpB=bmp;
+      writeSlot=0;
+    }
+  }).catch(function(){capturingBmp=false;});
 }
 
-setInterval(captureCleanSlot,500);
+setInterval(captureCleanSlot,1500);
 
 function applyAdGate(active,mode){
   adGateActive=Boolean(active);
   adGateMode=mode==="hide"?"hide":"freeze";
-  if(adGateActive&&adGateMode==="freeze"&&hasCleanFrame){
-    // Use the older slot if two frames exist so ad frame 1 cannot leak into freeze.
-    var older=hasSecondFrame?(writeSlot===0?slotA:slotB):(writeSlot===0?slotB:slotA);
-    if(older.width>0&&older.height>0){
-      freezeEl.width=older.width;
-      freezeEl.height=older.height;
-      freezeCtx.clearRect(0,0,freezeEl.width,freezeEl.height);
-      freezeCtx.drawImage(older,0,0);
+  if(adGateActive&&adGateMode==="freeze"){
+    // Use the older ImageBitmap slot so ad frame 1 cannot leak into freeze.
+    var older=(bmpA&&bmpB)?(writeSlot===0?bmpA:bmpB):(bmpA||bmpB);
+    if(older&&older.width>0&&older.height>0){
+      if(!freezeCtx)freezeCtx=freezeEl.getContext("2d");
+      if(freezeCtx){
+        freezeEl.width=older.width;
+        freezeEl.height=older.height;
+        freezeCtx.clearRect(0,0,freezeEl.width,freezeEl.height);
+        freezeCtx.drawImage(older,0,0);
+      }
     }
   }
   updateVisibility();
@@ -219,8 +234,7 @@ function resetPeer(){
   pendingCandidates=[];
   if(pc){try{pc.close();}catch(_){} pc=null;}
   hasLiveVideo=false;
-  hasCleanFrame=false;
-  hasSecondFrame=false;
+  clearCleanSlots();
   videoEl.srcObject=null;
   updateVisibility();
 }
@@ -232,6 +246,12 @@ function ensurePeer(){
     if(ev.candidate){sendSignal({type:"ice",candidate:ev.candidate.toJSON()});}
   };
   pc.ontrack=function(ev){
+    if(ev.receiver&&ev.track&&ev.track.kind==="video"){
+      try{
+        if("jitterBufferTarget" in ev.receiver)ev.receiver.jitterBufferTarget=40;
+        if("playoutDelayHint" in ev.receiver)ev.receiver.playoutDelayHint=0.04;
+      }catch(_){}
+    }
     var stream=ev.streams&&ev.streams[0]?ev.streams[0]:new MediaStream([ev.track]);
     if(videoEl.srcObject!==stream){videoEl.srcObject=stream;}
     videoEl.play().catch(function(){});
@@ -244,7 +264,11 @@ function ensurePeer(){
       try{
         var msg=JSON.parse(String(m.data));
         if(msg&&msg.type==="ad-gate")applyAdGate(msg.active,msg.mode);
-        else if(msg&&msg.type==="reset-buffer"){hasCleanFrame=false;hasSecondFrame=false;}
+        else if(msg&&msg.type==="reset-buffer")clearCleanSlots();
+        else if(msg&&msg.type==="config"&&typeof msg.adFreezeEnabled==="boolean"){
+          adFreezeEnabled=msg.adFreezeEnabled;
+          if(!adFreezeEnabled)clearCleanSlots();
+        }
       }catch(_){}
     };
   };
@@ -264,6 +288,11 @@ async function handleSignal(data){
   if(data.type==="stop"){
     applyAdGate(false,"freeze");
     resetPeer();
+    return;
+  }
+  if(data.type==="config"&&typeof data.adFreezeEnabled==="boolean"){
+    adFreezeEnabled=data.adFreezeEnabled;
+    if(!adFreezeEnabled)clearCleanSlots();
     return;
   }
   if(data.type==="ad-gate"){
@@ -336,6 +365,7 @@ export function buildReceiverHashConfig(config: ReceiverConfig): string {
       password: config.password,
       channelId: config.channelId,
       showIdleFrame: Boolean(config.showIdleFrame),
+      adFreezeEnabled: config.adFreezeEnabled !== false,
     })
   )}`;
 }

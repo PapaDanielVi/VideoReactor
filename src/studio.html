@@ -47,10 +47,12 @@
           </div>
 
           <div class="telemetry-bar">
-            <span id="stat-res" class="stat-chip">--</span>
+            <span id="stat-yt-res" class="stat-chip">YT: --</span>
+            <span id="stat-obs-res" class="stat-chip">OBS: --</span>
             <span id="stat-fps" class="stat-chip">-- fps</span>
             <span id="stat-codec" class="stat-chip">--</span>
             <span id="stat-bitrate" class="stat-chip">-- Mbps</span>
+            <span id="stat-limit" class="stat-chip">Limit: --</span>
           </div>
 
           <button id="pause-preview-btn" class="preview-toggle-btn" type="button" title="Pause Studio preview encoding to minimize GPU usage while monitoring in OBS">
@@ -200,6 +202,33 @@
               Hide in OBS (H)
             </button>
           </div>
+
+          <div class="grid-2-eq">
+            <label class="field">
+              <span>Stream Codec</span>
+              <select id="codec-select">
+                <option value="h264">H.264 (Hardware)</option>
+                <option value="vp9">VP9 (Sharpest)</option>
+                <option value="av1">AV1</option>
+                <option value="vp8">VP8</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Target Bitrate</span>
+              <select id="bitrate-select">
+                <option value="0">Auto (10 to 50 Mbps)</option>
+                <option value="10000">10 Mbps</option>
+                <option value="20000">20 Mbps</option>
+                <option value="32000">32 Mbps</option>
+                <option value="50000">50 Mbps</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="check-row">
+            <input id="auto-pause-preview-check" type="checkbox" checked />
+            <span>Auto-pause Studio preview while OBS is live</span>
+          </label>
         </section>
 
         <section class="panel">
@@ -241,29 +270,8 @@
         </section>
 
         <details class="panel collapsible">
-          <summary class="panel-summary">Advanced: Codec, Bitrate &amp; Receiver</summary>
+          <summary class="panel-summary">Advanced: OBS Receiver Delivery</summary>
           <div class="panel-body">
-            <div class="grid-2-eq">
-              <label class="field">
-                <span>Preferred Codec</span>
-                <select id="codec-select">
-                  <option value="h264">H.264 (Hardware)</option>
-                  <option value="vp9">VP9</option>
-                  <option value="vp8">VP8</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Max Bitrate</span>
-                <select id="bitrate-select">
-                  <option value="0">Auto (By Res)</option>
-                  <option value="6000">6 Mbps</option>
-                  <option value="12000">12 Mbps</option>
-                  <option value="22000">22 Mbps</option>
-                  <option value="35000">35 Mbps</option>
-                </select>
-              </label>
-            </div>
-
             <label class="field">
               <span>OBS Receiver Delivery</span>
               <select id="receiver-mode-select">
@@ -299,6 +307,7 @@
       </aside>
     </div>
   </div>
+  <video id="keepalive-video" class="keepalive-sink" autoplay muted playsinline></video>
   <script type="module" src="./studio/studio.ts"></script>
 </body>
 </html>

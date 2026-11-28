@@ -30,6 +30,9 @@ export interface PlayerStateSnapshot {
   activeCodec: string;
   obsBitrateKbps: number;
   obsFps: number;
+  obsSentWidth: number;
+  obsSentHeight: number;
+  obsQualityLimit: string;
 }
 
 export type PlayerCommand =
@@ -49,11 +52,12 @@ export type PlayerCommand =
   | { type: 'skipAdNow' };
 
 export interface ObsSignalPayload {
-  type: 'ready' | 'ping' | 'offer' | 'answer' | 'ice' | 'stop' | 'ad-gate';
+  type: 'ready' | 'ping' | 'offer' | 'answer' | 'ice' | 'stop' | 'ad-gate' | 'config';
   sdp?: string;
   candidate?: RTCIceCandidateInit;
   active?: boolean;
   mode?: 'freeze' | 'hide';
+  adFreezeEnabled?: boolean;
 }
 
 export interface PreviewSignalPayload {

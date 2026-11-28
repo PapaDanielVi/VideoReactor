@@ -9,6 +9,7 @@ import type {
 } from '../shared/messages';
 import {
   bitrateForResolution,
+  mungeOpusHighQuality,
   mungeSdpBitrate,
   selectPreferredVideoCodecs,
   type VideoCodecPreference,
@@ -48,9 +49,9 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
   (window as unknown as Record<string, unknown>)[CONTENT_FLAG] = true;
 
   const audioGraphCache = new WeakMap<HTMLVideoElement, AudioSplitGraph>();
+  const captureStreamCache = new WeakMap<HTMLVideoElement, MediaStream>();
 
   let currentVideo: CapturableVideoElement | null = null;
-  let capturedVideoStream: MediaStream | null = null;
   let activeAudioGraph: AudioSplitGraph | null = null;
 
   let pcObs: RTCPeerConnection | null = null;
@@ -91,6 +92,9 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
   let activeCodec = '';
   let obsBitrateKbps = 0;
   let obsFps = 0;
+  let obsSentWidth = 0;
+  let obsSentHeight = 0;
+  let obsQualityLimit = 'none';
   let prevStatsBytes = 0;
   let prevStatsTime = 0;
   let lastVideoId = '';
@@ -336,6 +340,21 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     sendPlayerState();
   }
 
+  function getCachedCaptureStream(video: CapturableVideoElement): MediaStream | null {
+    const cached = captureStreamCache.get(video);
+    const existingTrack = cached?.getVideoTracks()[0];
+    if (cached && existingTrack && existingTrack.readyState === 'live') {
+      return cached;
+    }
+
+    const captureFn = video.captureStream ?? video.mozCaptureStream;
+    if (!captureFn) return null;
+
+    const fresh = captureFn.call(video);
+    captureStreamCache.set(video, fresh);
+    return fresh;
+  }
+
   function getCleanTracks(video: CapturableVideoElement): {
     videoTrack: MediaStreamTrack | null;
     audioTrack: MediaStreamTrack | null;
@@ -347,13 +366,12 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     activeAudioGraph = ensureAudioGraph(video);
     applyAudioGains(0);
 
-    const captureFn = video.captureStream ?? video.mozCaptureStream;
-    capturedVideoStream = captureFn ? captureFn.call(video) : null;
-
-    const videoTrack = capturedVideoStream?.getVideoTracks()[0] ?? null;
+    const capturedStream = getCachedCaptureStream(video);
+    const videoTrack = capturedStream?.getVideoTracks()[0] ?? null;
     if (videoTrack) {
       try {
-        videoTrack.contentHint = 'motion';
+        // Avoid "motion" hint so Chromium does not downscale spatial resolution under brief spikes.
+        videoTrack.contentHint = '';
       } catch {
         // Optional property.
       }
@@ -361,10 +379,22 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
 
     const audioTrack =
       activeAudioGraph?.obsDest.stream.getAudioTracks()[0] ??
-      capturedVideoStream?.getAudioTracks()[0] ??
+      capturedStream?.getAudioTracks()[0] ??
       null;
 
     return { videoTrack, audioTrack };
+  }
+
+  function getCurrentObsBitrateProfile() {
+    const width = currentVideo?.videoWidth || 1920;
+    const height = currentVideo?.videoHeight || 1080;
+    return bitrateForResolution(width, height, maxBitrateOverrideKbps);
+  }
+
+  function mungeObsSdp(sdp: string | undefined): string | undefined {
+    if (!sdp) return sdp;
+    const profile = getCurrentObsBitrateProfile();
+    return mungeOpusHighQuality(mungeSdpBitrate(sdp, profile), 256_000);
   }
 
   function applyPreferredCodecs(pc: RTCPeerConnection): void {
@@ -472,6 +502,9 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     activeCodec = '';
     obsBitrateKbps = 0;
     obsFps = 0;
+    obsSentWidth = 0;
+    obsSentHeight = 0;
+    obsQualityLimit = 'none';
     prevStatsBytes = 0;
     prevStatsTime = 0;
   }
@@ -521,6 +554,10 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
 
     obsDataChannel = pc.createDataChannel('vr-control', { ordered: true });
     obsDataChannel.onopen = () => {
+      sendDataChannelMessage({
+        type: 'config',
+        adFreezeEnabled: adMode === 'freeze',
+      });
       if (adAudioGated) {
         sendDataChannelMessage({
           type: 'ad-gate',
@@ -530,9 +567,35 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
       }
     };
 
-    obsVideoSender = pc.addTrack(videoTrack, obsStream);
+    const profile = getCurrentObsBitrateProfile();
+    const videoTransceiver = pc.addTransceiver(videoTrack, {
+      direction: 'sendonly',
+      streams: [obsStream],
+      sendEncodings: [
+        {
+          maxBitrate: profile.maxKbps * 1000,
+          maxFramerate: 60,
+          scaleResolutionDownBy: 1,
+          priority: 'high',
+          networkPriority: 'high',
+        },
+      ],
+    });
+    obsVideoSender = videoTransceiver.sender;
+
     if (audioTrack) {
-      obsAudioSender = pc.addTrack(audioTrack, obsStream);
+      const audioTransceiver = pc.addTransceiver(audioTrack, {
+        direction: 'sendonly',
+        streams: [obsStream],
+        sendEncodings: [
+          {
+            maxBitrate: 256_000,
+            priority: 'high',
+            networkPriority: 'high',
+          },
+        ],
+      });
+      obsAudioSender = audioTransceiver.sender;
     }
 
     applyPreferredCodecs(pc);
@@ -557,12 +620,7 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     };
 
     const offer = await pc.createOffer();
-    const profile = bitrateForResolution(
-      video.videoWidth || 1920,
-      video.videoHeight || 1080,
-      maxBitrateOverrideKbps
-    );
-    const mungedSdp = offer.sdp ? mungeSdpBitrate(offer.sdp, profile) : offer.sdp;
+    const mungedSdp = mungeObsSdp(offer.sdp);
     await pc.setLocalDescription({ type: 'offer', sdp: mungedSdp });
     await applyObsEncodingParameters();
 
@@ -634,7 +692,8 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     }
 
     if (payload.type === 'answer' && payload.sdp && pcObs) {
-      await pcObs.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
+      const mungedAnswer = mungeObsSdp(payload.sdp) ?? payload.sdp;
+      await pcObs.setRemoteDescription({ type: 'answer', sdp: mungedAnswer });
       for (const candidate of obsPendingCandidates) {
         try {
           await pcObs.addIceCandidate(candidate);
@@ -773,6 +832,9 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
       activeCodec,
       obsBitrateKbps,
       obsFps,
+      obsSentWidth,
+      obsSentHeight,
+      obsQualityLimit,
     };
   }
 
@@ -855,6 +917,10 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
         adMode = command.mode;
         autoSkipAds = command.autoSkipAds;
         muteLocalDuringAds = command.muteLocalDuringAds;
+        sendDataChannelMessage({
+          type: 'config',
+          adFreezeEnabled: adMode === 'freeze',
+        });
         if (adMode === 'passthrough') {
           adAudioGated = false;
           sendDataChannelMessage({ type: 'ad-gate', active: false, mode: 'freeze' });
@@ -878,11 +944,13 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
         }
         break;
       case 'setEncodingOptions': {
-        const codecChanged = codecPreference !== command.codec;
+        const changed =
+          codecPreference !== command.codec ||
+          maxBitrateOverrideKbps !== command.maxBitrateOverrideKbps;
         codecPreference = command.codec;
         maxBitrateOverrideKbps = command.maxBitrateOverrideKbps;
         if (obsStreamingWanted) {
-          if (codecChanged) {
+          if (changed) {
             await startObsPeerOffer();
           } else {
             await applyObsEncodingParameters();
@@ -922,6 +990,9 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
           prevStatsBytes = bytes;
           prevStatsTime = now;
           obsFps = Math.round(Number(report.framesPerSecond ?? 0));
+          obsSentWidth = Math.round(Number(report.frameWidth ?? 0));
+          obsSentHeight = Math.round(Number(report.frameHeight ?? 0));
+          obsQualityLimit = String(report.qualityLimitationReason ?? 'none');
           const mime = report.codecId ? codecMap.get(String(report.codecId)) : '';
           if (mime) {
             activeCodec = mime.replace(/^video\//i, '').toUpperCase();
