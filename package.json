@@ -1,0 +1,22 @@
+{
+  "name": "videoreactor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Stream clean, UI-free YouTube video and audio directly into OBS scenes over localhost WebRTC.",
+  "scripts": {
+    "build": "tsc --noEmit && node scripts/build.mjs",
+    "dev": "node scripts/build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.300",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  }
+}

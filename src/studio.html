@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VideoReactor Studio</title>
+  <link rel="stylesheet" href="./studio/studio.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="live-dot" id="live-dot" aria-hidden="true"></span>
+        <span class="brand-name">VideoReactor</span>
+        <span class="brand-sub">Studio</span>
+      </div>
+
+      <form id="load-url-form" class="url-bar">
+        <input
+          id="url-input"
+          type="url"
+          placeholder="Paste a YouTube video or Shorts URL to load..."
+          autocomplete="off"
+        />
+        <button type="submit" class="btn btn-secondary btn-sm">Load</button>
+      </form>
+
+      <div class="status-group">
+        <span id="pill-yt" class="pill pill-muted">YouTube: Waiting</span>
+        <span id="pill-keepalive" class="pill pill-muted" title="Keeps Chrome decoding frames while YouTube is in a background tab">
+          Keep-Alive: Off
+        </span>
+        <span id="pill-obs" class="pill pill-muted">OBS: Disconnected</span>
+        <span id="pill-stream" class="pill pill-muted">Feed: Idle</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <section class="stage-column">
+        <div class="monitor-wrap">
+          <video id="preview-video" autoplay muted playsinline></video>
+          <div id="preview-placeholder" class="monitor-placeholder">
+            <div class="placeholder-title" id="placeholder-title">Connecting to YouTube tab...</div>
+            <div class="placeholder-sub" id="placeholder-sub">
+              Your clean UI-free preview will appear here.
+            </div>
+          </div>
+
+          <div class="telemetry-bar">
+            <span id="stat-res" class="stat-chip">--</span>
+            <span id="stat-fps" class="stat-chip">-- fps</span>
+            <span id="stat-codec" class="stat-chip">--</span>
+            <span id="stat-bitrate" class="stat-chip">-- Mbps</span>
+          </div>
+
+          <button id="pause-preview-btn" class="preview-toggle-btn" type="button" title="Pause Studio preview encoding to minimize GPU usage while monitoring in OBS">
+            Pause Preview
+          </button>
+
+          <div id="ad-banner" class="ad-banner hidden">
+            <span class="ad-dot"></span>
+            <span id="ad-banner-text">Ad playing (OBS gated)</span>
+            <button id="skip-ad-btn" class="btn btn-xs btn-amber" type="button">Try Skip</button>
+            <button id="ad-focus-yt-btn" class="btn btn-xs btn-secondary" type="button">Focus YouTube</button>
+          </div>
+        </div>
+
+        <div class="video-meta-bar">
+          <div class="video-title-wrap">
+            <h2 id="video-title" class="video-title">No video loaded</h2>
+            <span id="video-quality-badge" class="quality-badge">Auto</span>
+          </div>
+          <button id="focus-yt-btn" class="btn btn-secondary btn-sm" type="button">
+            Focus YouTube Tab
+          </button>
+        </div>
+
+        <div class="transport-card">
+          <div class="seek-row">
+            <span id="time-current" class="timecode">0:00</span>
+            <input id="seek-slider" type="range" min="0" max="100" step="0.1" value="0" />
+            <span id="time-total" class="timecode">0:00</span>
+          </div>
+
+          <div class="controls-row">
+            <div class="transport-buttons">
+              <button id="skip-back-10" class="btn btn-icon" type="button" title="Back 10s (J)">-10s</button>
+              <button id="skip-back-5" class="btn btn-icon" type="button" title="Back 5s (Left)">-5s</button>
+              <button id="play-pause-btn" class="btn btn-primary btn-play" type="button" title="Play / Pause (Space)">
+                Play
+              </button>
+              <button id="skip-fwd-5" class="btn btn-icon" type="button" title="Forward 5s (Right)">+5s</button>
+              <button id="skip-fwd-10" class="btn btn-icon" type="button" title="Forward 10s (L)">+10s</button>
+            </div>
+
+            <div class="selectors-group">
+              <label class="inline-select">
+                <span>Speed</span>
+                <select id="rate-select">
+                  <option value="0.5">0.5x</option>
+                  <option value="0.75">0.75x</option>
+                  <option value="1" selected>1x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="1.75">1.75x</option>
+                  <option value="2">2x</option>
+                </select>
+              </label>
+
+              <label class="inline-select">
+                <span>YouTube Quality</span>
+                <select id="quality-select">
+                  <option value="auto">Auto</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="audio-row">
+            <div class="audio-channel">
+              <button id="local-mute-btn" class="btn btn-secondary btn-xs" type="button" title="Mute local Chrome audio without muting OBS (M)">
+                Local: On
+              </button>
+              <input id="local-volume" type="range" min="0" max="100" value="100" />
+              <span id="local-volume-val" class="vol-label">100%</span>
+            </div>
+
+            <div class="audio-channel">
+              <span class="audio-label">OBS Audio Gain</span>
+              <input id="obs-gain" type="range" min="0" max="150" value="100" />
+              <span id="obs-gain-val" class="vol-label">100%</span>
+            </div>
+          </div>
+
+          <div class="shortcuts-hint">
+            Shortcuts: <code>Space</code> Play/Pause, <code>Left/Right</code> 5s, <code>J/L</code> 10s, <code>M</code> Mute Local, <code>H</code> Panic Hide OBS
+          </div>
+        </div>
+      </section>
+
+      <aside class="sidebar">
+        <section class="panel">
+          <div class="panel-header">
+            <h3>OBS Connection</h3>
+            <span id="obs-version" class="muted-sm"></span>
+          </div>
+          <div class="grid-host">
+            <label class="field">
+              <span>Host</span>
+              <input id="obs-host" type="text" placeholder="127.0.0.1" />
+            </label>
+            <label class="field">
+              <span>Port</span>
+              <input id="obs-port" type="number" min="1" max="65535" placeholder="4455" />
+            </label>
+          </div>
+          <label class="field">
+            <span>WebSocket Password</span>
+            <input id="obs-password" type="password" placeholder="Optional" />
+          </label>
+          <div class="btn-row">
+            <button id="obs-connect-btn" class="btn btn-secondary flex-1" type="button">
+              Connect OBS
+            </button>
+          </div>
+          <div id="obs-log" class="log-line">Enable OBS Tools -> WebSocket Server Settings (port 4455).</div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h3>OBS Scene &amp; Broadcast</h3>
+            <span id="canvas-size" class="muted-sm"></span>
+          </div>
+
+          <div class="grid-2-eq">
+            <label class="field">
+              <span>Scene Name</span>
+              <input id="scene-name" list="obs-scenes-list" type="text" placeholder="VideoReactor" />
+              <datalist id="obs-scenes-list"></datalist>
+            </label>
+            <label class="field">
+              <span>Source Name</span>
+              <input id="source-name" type="text" placeholder="VideoReactor Feed" />
+            </label>
+          </div>
+
+          <button id="provision-btn" class="btn btn-secondary w-full" type="button" disabled>
+            Provision Scene &amp; Browser Source
+          </button>
+
+          <button id="stream-toggle-btn" class="btn btn-primary w-full" type="button" disabled>
+            Start OBS Stream
+          </button>
+
+          <div class="btn-row">
+            <button id="switch-scene-btn" class="btn btn-secondary flex-1" type="button" disabled>
+              Switch to Scene
+            </button>
+            <button id="panic-hide-btn" class="btn btn-secondary flex-1" type="button" disabled>
+              Hide in OBS (H)
+            </button>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h3>Layout Presets</h3>
+            <span id="active-layout-label" class="muted-sm">Fullscreen</span>
+          </div>
+          <div id="layout-grid" class="layout-grid"></div>
+          <label class="check-row">
+            <input id="auto-shorts-check" type="checkbox" checked />
+            <span>Auto-adapt layout for YouTube Shorts (9:16)</span>
+          </label>
+          <label class="check-row">
+            <input id="match-native-res-check" type="checkbox" checked />
+            <span>Match native YouTube resolution in OBS source</span>
+          </label>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h3>Ad Handling</h3>
+          </div>
+          <label class="field">
+            <span>OBS output during YouTube ads</span>
+            <select id="ad-mode-select">
+              <option value="freeze">Freeze last clean frame + mute OBS</option>
+              <option value="hide">Hide OBS source completely</option>
+              <option value="passthrough">Pass through (no gating)</option>
+            </select>
+          </label>
+          <label class="check-row">
+            <input id="auto-skip-ads-check" type="checkbox" checked />
+            <span>Auto-click YouTube Skip button when ready</span>
+          </label>
+          <label class="check-row">
+            <input id="mute-local-ads-check" type="checkbox" checked />
+            <span>Mute local audio while ad plays</span>
+          </label>
+        </section>
+
+        <details class="panel collapsible">
+          <summary class="panel-summary">Advanced: Codec, Bitrate &amp; Receiver</summary>
+          <div class="panel-body">
+            <div class="grid-2-eq">
+              <label class="field">
+                <span>Preferred Codec</span>
+                <select id="codec-select">
+                  <option value="h264">H.264 (Hardware)</option>
+                  <option value="vp9">VP9</option>
+                  <option value="vp8">VP8</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Max Bitrate</span>
+                <select id="bitrate-select">
+                  <option value="0">Auto (By Res)</option>
+                  <option value="6000">6 Mbps</option>
+                  <option value="12000">12 Mbps</option>
+                  <option value="22000">22 Mbps</option>
+                  <option value="35000">35 Mbps</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>OBS Receiver Delivery</span>
+              <select id="receiver-mode-select">
+                <option value="data-url">Auto (Inline Data URL)</option>
+                <option value="local-file">Local HTML File (is_local_file)</option>
+                <option value="custom-url">Custom Hosted URL</option>
+              </select>
+            </label>
+
+            <div id="local-file-box" class="sub-box hidden">
+              <label class="field">
+                <span>Local Receiver Path</span>
+                <input id="local-path-input" type="text" placeholder="/path/to/video-reactor-receiver.html" />
+              </label>
+              <button id="download-receiver-btn" class="btn btn-secondary btn-sm w-full" type="button">
+                Save Local Receiver HTML &amp; Apply
+              </button>
+            </div>
+
+            <div id="custom-url-box" class="sub-box hidden">
+              <label class="field">
+                <span>Custom Receiver URL</span>
+                <input id="custom-url-input" type="url" placeholder="https://example.com/receiver.html" />
+              </label>
+            </div>
+
+            <label class="check-row">
+              <input id="show-idle-frame-check" type="checkbox" />
+              <span>Show alignment frame in OBS when idle</span>
+            </label>
+          </div>
+        </details>
+      </aside>
+    </div>
+  </div>
+  <script type="module" src="./studio/studio.ts"></script>
+</body>
+</html>

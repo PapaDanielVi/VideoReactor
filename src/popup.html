@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VideoReactor</title>
+  <link rel="stylesheet" href="./popup/popup.css" />
+</head>
+<body>
+  <main class="popup">
+    <header class="header">
+      <div class="brand">
+        <span class="dot" aria-hidden="true"></span>
+        <h1>VideoReactor</h1>
+      </div>
+      <span id="obs-pill" class="pill pill-muted">OBS Idle</span>
+    </header>
+
+    <section class="card" id="tab-card">
+      <div class="card-label">Current Tab</div>
+      <div id="tab-title" class="tab-title">Checking active tab...</div>
+      <div id="tab-hint" class="hint"></div>
+      <button id="launch-btn" class="btn btn-primary" type="button" disabled>
+        Open Reactor Studio
+      </button>
+    </section>
+
+    <section class="card">
+      <div class="card-label">OBS WebSocket v5</div>
+      <div class="grid-2">
+        <label class="field">
+          <span>Host</span>
+          <input id="obs-host" type="text" placeholder="127.0.0.1" />
+        </label>
+        <label class="field">
+          <span>Port</span>
+          <input id="obs-port" type="number" min="1" max="65535" placeholder="4455" />
+        </label>
+      </div>
+      <label class="field">
+        <span>Password (optional)</span>
+        <input id="obs-password" type="password" placeholder="Leave blank if auth disabled" />
+      </label>
+      <div class="row">
+        <button id="test-obs-btn" class="btn btn-secondary" type="button">Test &amp; Save</button>
+        <span id="test-status" class="status-text"></span>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="./popup/popup.ts"></script>
+</body>
+</html>
