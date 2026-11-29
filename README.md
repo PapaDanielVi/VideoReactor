@@ -9,6 +9,16 @@ Stream clean, UI-free YouTube videos and stereo audio directly into an OBS Studi
 
 Built for reaction streamers, Twitch/YouTube creators, and video essayists who want a dedicated studio controller tab while OBS receives a clean raw video feed.
 
+## Screenshots
+
+### OBS Studio Clean Feed (60 fps, 1.5% CPU, dedicated Audio Mixer track)
+
+![VideoReactor clean YouTube video feed inside OBS Studio 33 with zero player UI and dedicated audio mixer track](screenshots/obs-clean-feed.png)
+
+### VideoReactor Studio Control Deck
+
+![VideoReactor Studio Chrome extension tab showing OBS WebSocket v5 connection, codec and bitrate controls, layout presets, and playback transport](screenshots/studio-control-deck.png)
+
 ## Why VideoReactor
 
 Capturing a browser window for YouTube reactions usually means cropping out player chrome, leaking the scrub bar whenever you pause, or fighting desktop audio bleed. VideoReactor pulls raw decoded frames straight from YouTube's `<video>` element via `HTMLVideoElement.captureStream()` and sends them directly to an OBS Browser Source over localhost WebRTC (`127.0.0.1`), signaled through OBS Studio's built-in WebSocket v5 server.
