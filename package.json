@@ -3,7 +3,30 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Stream clean, UI-free YouTube video and audio directly into OBS scenes over localhost WebRTC.",
+  "license": "MIT",
+  "author": "Daniel (https://github.com/PapaDanielVi)",
+  "description": "Chrome Manifest V3 extension that streams clean, UI-free YouTube video and stereo audio directly into OBS Studio scenes over localhost WebRTC.",
+  "homepage": "https://github.com/PapaDanielVi/VideoReactor#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PapaDanielVi/VideoReactor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/PapaDanielVi/VideoReactor/issues"
+  },
+  "keywords": [
+    "obs",
+    "obs-studio",
+    "obs-websocket",
+    "chrome-extension",
+    "youtube",
+    "webrtc",
+    "streaming",
+    "reaction-videos",
+    "browser-source",
+    "manifest-v3",
+    "typescript"
+  ],
   "scripts": {
     "build": "tsc --noEmit && node scripts/build.mjs",
     "dev": "node scripts/build.mjs --watch",
