@@ -19,6 +19,10 @@ Built for reaction streamers, Twitch/YouTube creators, and video essayists who w
 
 ![VideoReactor Studio Chrome extension tab showing OBS WebSocket v5 connection, codec and bitrate controls, layout presets, and playback transport](screenshots/studio-control-deck.png)
 
+### One-Click "React in OBS" Button on YouTube
+
+![VideoReactor React in OBS button integrated into the YouTube video action bar](screenshots/youtube-react-button.png)
+
 ## Why VideoReactor
 
 Capturing a browser window for YouTube reactions usually means cropping out player chrome, leaking the scrub bar whenever you pause, or fighting desktop audio bleed. VideoReactor pulls raw decoded frames straight from YouTube's `<video>` element via `HTMLVideoElement.captureStream()` and sends them directly to an OBS Browser Source over localhost WebRTC (`127.0.0.1`), signaled through OBS Studio's built-in WebSocket v5 server.
