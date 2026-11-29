@@ -24,6 +24,7 @@ import {
   buildReceiverHtml,
   type ReceiverConfig,
 } from '../shared/receiverTemplate';
+import { isYouTubeHostUrl } from '../shared/streamLifecycle';
 import {
   loadSettings,
   saveSettings,
@@ -120,8 +121,10 @@ const showIdleFrameCheck = document.getElementById('show-idle-frame-check') as H
 
 // State
 const query = new URLSearchParams(location.search);
-const ytTabId = Number(query.get('tabId') ?? 0);
+let ytTabId = Number(query.get('tabId') ?? 0);
+let ytTabAlive = ytTabId > 0;
 const keepAliveStreamId = query.get('streamId') ?? '';
+let reattachDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 let settings!: StoredSettings;
 let bgPort: chrome.runtime.Port | null = null;
@@ -411,7 +414,7 @@ function updateObsUiControls(): void {
   const connected = obsClient.isConnected;
   obsConnectBtn.textContent = connected ? 'Disconnect OBS' : 'Connect OBS';
   provisionBtn.disabled = !connected;
-  streamToggleBtn.disabled = !connected || !ytTabId;
+  streamToggleBtn.disabled = !connected || !ytTabId || !ytTabAlive;
   switchSceneBtn.disabled = !connected || !provisionedSceneName;
   panicHideBtn.disabled = !connected || provisionedSceneItemId === null;
 
@@ -852,10 +855,20 @@ function updatePlayerUi(state: PlayerStateSnapshot): void {
   lastPlayerState = state;
 
   if (!state.ready) {
-    pillYtEl.textContent = 'YouTube: Disconnected';
-    pillYtEl.className = 'pill pill-warn';
-    placeholderTitle.textContent = state.title || 'YouTube tab unavailable';
-    placeholderSub.textContent = 'Re-open VideoReactor from a YouTube video tab.';
+    if (!ytTabAlive) {
+      pillYtEl.textContent = 'YouTube: Tab Closed';
+      pillYtEl.className = 'pill pill-warn';
+      placeholderTitle.textContent = 'YouTube tab was closed';
+      placeholderSub.textContent = 'Paste a YouTube URL in the top bar to open a new video tab.';
+    } else {
+      pillYtEl.textContent = 'YouTube: Browsing';
+      pillYtEl.className = 'pill pill-warn';
+      placeholderTitle.textContent = state.title || 'Waiting for a YouTube video...';
+      placeholderSub.textContent = obsStreamRequested
+        ? 'OBS feed will resume automatically as soon as you play a video.'
+        : 'Open any YouTube video or Short in the linked tab.';
+    }
+    videoTitleEl.textContent = state.title || 'No video playing';
     previewPlaceholder.classList.remove('hidden');
     return;
   }
@@ -994,8 +1007,28 @@ function bindUiEvents(): void {
   loadUrlForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const url = urlInput.value.trim();
-    if (!url) return;
-    sendPlayerCommand({ type: 'loadUrl', url });
+    if (!url || !isYouTubeHostUrl(url)) {
+      setObsLog('Enter a valid https://www.youtube.com/... URL.');
+      return;
+    }
+    if (ytTabAlive && ytTabId > 0) {
+      sendPlayerCommand({ type: 'loadUrl', url });
+      setObsLog('Loading new YouTube video...');
+    } else {
+      // Previous YouTube tab was closed; ask background to open a fresh one and rebind Studio.
+      setObsLog('Opening a new YouTube tab...');
+      chrome.runtime.sendMessage(
+        { kind: 'OPEN_YOUTUBE_TAB', url } satisfies ExtensionMessage,
+        (res?: { ok?: boolean; newTabId?: number; error?: string }) => {
+          if (res?.ok && res.newTabId) {
+            connectToYouTubeTab(res.newTabId);
+            setObsLog('Linked new YouTube tab. Waiting for video to load...');
+          } else {
+            setObsLog(res?.error || 'Could not open YouTube tab.');
+          }
+        }
+      );
+    }
     urlInput.value = '';
   });
 
@@ -1207,6 +1240,211 @@ function bindUiEvents(): void {
   });
 }
 
+function resetTelemetryChips(): void {
+  statYtResEl.textContent = 'YT: --';
+  statObsResEl.textContent = 'OBS: --';
+  statObsResEl.className = 'stat-chip';
+  statFpsEl.textContent = '-- fps';
+  statCodecEl.textContent = '--';
+  statBitrateEl.textContent = '-- Mbps';
+  statLimitEl.textContent = 'Limit: --';
+  statLimitEl.className = 'stat-chip';
+  liveDotEl.classList.remove('live');
+  pillStreamEl.textContent = 'Feed: Idle';
+  pillStreamEl.className = 'pill pill-muted';
+}
+
+function stopKeepAliveCapture(): void {
+  if (keepAliveStream) {
+    keepAliveStream.getTracks().forEach((t) => t.stop());
+    keepAliveStream = null;
+    keepAliveVideo.srcObject = null;
+  }
+  pillKeepAliveEl.textContent = 'Keep-Alive: Off';
+  pillKeepAliveEl.className = 'pill pill-muted';
+}
+
+function scheduleReattachToYouTube(): void {
+  if (!ytTabAlive || !ytTabId) return;
+  if (reattachDebounceTimer !== null) {
+    clearTimeout(reattachDebounceTimer);
+  }
+  reattachDebounceTimer = setTimeout(() => {
+    reattachDebounceTimer = null;
+    if (!ytTabAlive || !ytTabId) return;
+
+    postPort({ kind: 'STUDIO_ATTACH', targetTabId: ytTabId });
+    sendPlayerCommand({ type: 'setLocalVolume', volume: localVolume, muted: localMuted });
+    sendPlayerCommand({ type: 'setObsGain', gain: obsGain });
+    sendPlayerCommand({
+      type: 'setAdOptions',
+      mode: settings.adMode,
+      autoSkipAds: settings.autoSkipAds,
+      muteLocalDuringAds: settings.muteLocalDuringAds,
+    });
+    sendPlayerCommand({ type: 'setPreviewPaused', paused: previewPaused });
+
+    if (!previewPaused) {
+      postPort({ kind: 'START_PREVIEW', targetTabId: ytTabId });
+    }
+
+    if (obsStreamRequested && obsClient.isConnected) {
+      setObsLog('YouTube reloaded. Reconnecting OBS stream automatically...');
+      postPort({
+        kind: 'START_OBS_STREAM',
+        targetTabId: ytTabId,
+        codec: settings.codecPreference,
+        maxBitrateOverrideKbps: settings.maxBitrateOverrideKbps,
+        adMode: settings.adMode,
+        autoSkipAds: settings.autoSkipAds,
+        muteLocalDuringAds: settings.muteLocalDuringAds,
+      });
+      broadcastToReceiver({
+        type: 'config',
+        adFreezeEnabled: settings.adMode === 'freeze',
+      }).catch(() => {});
+    }
+  }, 350);
+}
+
+function handleYouTubeUnloading(): void {
+  resetPreviewPeer();
+  adBannerEl.classList.add('hidden');
+  adGate.setAdActive(false);
+  pillYtEl.textContent = 'YouTube: Reloading...';
+  pillYtEl.className = 'pill pill-warn';
+  placeholderTitle.textContent = 'YouTube tab is reloading...';
+  placeholderSub.textContent = obsStreamRequested
+    ? 'OBS feed will reconnect automatically once the video loads.'
+    : 'Waiting for YouTube to finish loading.';
+  previewPlaceholder.classList.remove('hidden');
+
+  if (obsStreamRequested && obsClient.isConnected) {
+    // Clear the old frozen frame in OBS while the page reloads; auto-restarts on CONTENT_READY.
+    broadcastToReceiver({ type: 'stop' }).catch(() => {});
+    pillStreamEl.textContent = 'Feed: Reconnecting...';
+    pillStreamEl.className = 'pill pill-warn';
+  }
+}
+
+function handleYouTubeLeftSite(): void {
+  resetPreviewPeer();
+  adBannerEl.classList.add('hidden');
+  adGate.setAdActive(false);
+  resetTelemetryChips();
+
+  if (obsStreamRequested && obsClient.isConnected) {
+    broadcastToReceiver({ type: 'stop' }).catch(() => {});
+  }
+
+  pillYtEl.textContent = 'YouTube: Left Site';
+  pillYtEl.className = 'pill pill-warn';
+  videoTitleEl.textContent = 'Linked tab left YouTube';
+  placeholderTitle.textContent = 'Linked tab navigated away from YouTube';
+  placeholderSub.textContent =
+    'Navigate back to YouTube or paste a YouTube URL in the top bar above.';
+  previewPlaceholder.classList.remove('hidden');
+  setObsLog('Linked tab left YouTube. OBS feed cleared cleanly.');
+}
+
+function handleYouTubeTabClosed(): void {
+  ytTabAlive = false;
+  obsStreamRequested = false;
+  if (reattachDebounceTimer !== null) {
+    clearTimeout(reattachDebounceTimer);
+    reattachDebounceTimer = null;
+  }
+
+  resetPreviewPeer();
+  stopKeepAliveCapture();
+  adBannerEl.classList.add('hidden');
+  adGate.setAdActive(false);
+  resetTelemetryChips();
+
+  if (obsClient.isConnected) {
+    broadcastToReceiver({ type: 'stop' }).catch(() => {});
+  }
+
+  pillYtEl.textContent = 'YouTube: Tab Closed';
+  pillYtEl.className = 'pill pill-warn';
+  videoTitleEl.textContent = 'YouTube tab closed';
+  placeholderTitle.textContent = 'YouTube tab was closed';
+  placeholderSub.textContent =
+    'OBS feed has been cleared. Paste a YouTube URL in the top bar to open a new tab.';
+  previewPlaceholder.classList.remove('hidden');
+  updateObsUiControls();
+  setObsLog('YouTube tab closed. OBS feed stopped cleanly.');
+}
+
+function connectToYouTubeTab(tabId: number): void {
+  if (bgPort) {
+    try {
+      bgPort.disconnect();
+    } catch {
+      // Ignore.
+    }
+    bgPort = null;
+  }
+
+  ytTabId = tabId;
+  ytTabAlive = tabId > 0;
+  updateObsUiControls();
+
+  if (!ytTabId) return;
+
+  const updatedParams = new URLSearchParams(location.search);
+  updatedParams.set('tabId', String(tabId));
+  updatedParams.delete('streamId');
+  history.replaceState(null, '', `${location.pathname}?${updatedParams.toString()}`);
+
+  bgPort = chrome.runtime.connect({ name: `studio:${ytTabId}` });
+  bgPort.onMessage.addListener((msg: ExtensionMessage) => {
+    if (msg.kind === 'YT_TAB_OPENED') {
+      connectToYouTubeTab(msg.newTabId);
+      setObsLog('Linked new YouTube tab. Waiting for video to load...');
+      return;
+    }
+
+    if (msg.kind === 'CONTENT_UNLOADING') {
+      handleYouTubeUnloading();
+      return;
+    }
+
+    if (msg.kind === 'CONTENT_READY' || msg.kind === 'YT_TAB_RELOADED') {
+      ytTabAlive = true;
+      updateObsUiControls();
+      scheduleReattachToYouTube();
+      return;
+    }
+
+    if (msg.kind === 'YT_TAB_LEFT_YOUTUBE') {
+      handleYouTubeLeftSite();
+      return;
+    }
+
+    if (msg.kind === 'YT_TAB_CLOSED') {
+      handleYouTubeTabClosed();
+      return;
+    }
+
+    if (msg.kind === 'PLAYER_STATE') {
+      updatePlayerUi(msg.state);
+      return;
+    }
+
+    if (msg.kind === 'SIGNAL_PREVIEW_FROM_CONTENT') {
+      handlePreviewSignalFromContent(msg.payload).catch(() => {});
+      return;
+    }
+
+    if (msg.kind === 'SIGNAL_OBS_FROM_CONTENT') {
+      broadcastToReceiver(msg.payload).catch(() => {});
+    }
+  });
+
+  scheduleReattachToYouTube();
+}
+
 async function init(): Promise<void> {
   settings = await loadSettings();
   activeLayout = settings.defaultLayout;
@@ -1280,39 +1518,14 @@ async function init(): Promise<void> {
   bindUiEvents();
   updateObsUiControls();
 
-  if (!ytTabId) {
+  if (ytTabId) {
+    await startKeepAliveCapture();
+    connectToYouTubeTab(ytTabId);
+  } else {
     placeholderTitle.textContent = 'No YouTube tab linked';
-    placeholderSub.textContent = 'Open a YouTube video and click VideoReactor in the Chrome toolbar.';
-    return;
+    placeholderSub.textContent =
+      'Paste a YouTube URL in the top bar or launch VideoReactor from a YouTube tab.';
   }
-
-  await startKeepAliveCapture();
-
-  bgPort = chrome.runtime.connect({ name: `studio:${ytTabId}` });
-  bgPort.onMessage.addListener((msg: ExtensionMessage) => {
-    if (msg.kind === 'PLAYER_STATE') {
-      updatePlayerUi(msg.state);
-      return;
-    }
-
-    if (msg.kind === 'SIGNAL_PREVIEW_FROM_CONTENT') {
-      handlePreviewSignalFromContent(msg.payload).catch(() => {});
-      return;
-    }
-
-    if (msg.kind === 'SIGNAL_OBS_FROM_CONTENT') {
-      broadcastToReceiver(msg.payload).catch(() => {});
-    }
-  });
-
-  postPort({ kind: 'STUDIO_ATTACH', targetTabId: ytTabId });
-  postPort({ kind: 'START_PREVIEW', targetTabId: ytTabId });
-  sendPlayerCommand({
-    type: 'setAdOptions',
-    mode: settings.adMode,
-    autoSkipAds: settings.autoSkipAds,
-    muteLocalDuringAds: settings.muteLocalDuringAds,
-  });
 
   // Auto-connect to OBS in the background on Studio launch.
   connectObs().catch(() => {});

@@ -1,4 +1,5 @@
 import type { ExtensionMessage } from '../shared/messages';
+import { isYouTubeHostUrl } from '../shared/streamLifecycle';
 
 const studioPortsByYtTab = new Map<number, Set<chrome.runtime.Port>>();
 const ytTabByStudioPort = new Map<chrome.runtime.Port, number>();
@@ -160,6 +161,23 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
 
+    if (msg.kind === 'OPEN_YOUTUBE_TAB') {
+      if (!isYouTubeHostUrl(msg.url)) return;
+      chrome.tabs
+        .create({ url: msg.url, active: false })
+        .then((tab) => {
+          if (tab.id !== undefined) {
+            port.postMessage({
+              kind: 'YT_TAB_OPENED',
+              newTabId: tab.id,
+              url: msg.url,
+            } satisfies ExtensionMessage);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
     if (
       msg.kind === 'STUDIO_ATTACH' ||
       msg.kind === 'START_OBS_STREAM' ||
@@ -215,6 +233,20 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.runtime.onMessage.addListener((msg: ExtensionMessage, sender, sendResponse) => {
+  if (msg.kind === 'OPEN_YOUTUBE_TAB') {
+    if (!isYouTubeHostUrl(msg.url)) {
+      sendResponse({ ok: false, error: 'Invalid YouTube URL' });
+      return false;
+    }
+    chrome.tabs
+      .create({ url: msg.url, active: false })
+      .then((tab) => sendResponse({ ok: true, newTabId: tab.id ?? 0 }))
+      .catch((err: unknown) =>
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+      );
+    return true;
+  }
+
   if (msg.kind === 'LAUNCH_STUDIO') {
     const targetTabId = msg.targetTabId > 0 ? msg.targetTabId : sender.tab?.id;
     if (!targetTabId) {
@@ -232,7 +264,9 @@ chrome.runtime.onMessage.addListener((msg: ExtensionMessage, sender, sendRespons
   if (
     msg.kind === 'PLAYER_STATE' ||
     msg.kind === 'SIGNAL_OBS_FROM_CONTENT' ||
-    msg.kind === 'SIGNAL_PREVIEW_FROM_CONTENT'
+    msg.kind === 'SIGNAL_PREVIEW_FROM_CONTENT' ||
+    msg.kind === 'CONTENT_READY' ||
+    msg.kind === 'CONTENT_UNLOADING'
   ) {
     const sourceTabId = sender.tab?.id ?? msg.sourceTabId;
     if (sourceTabId !== undefined) {
@@ -244,39 +278,47 @@ chrome.runtime.onMessage.addListener((msg: ExtensionMessage, sender, sendRespons
   return false;
 });
 
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!studioPortsByYtTab.has(tabId)) return;
+  const currentUrl = changeInfo.url ?? tab.url;
+
+  if (changeInfo.status === 'loading' && currentUrl && !isYouTubeHostUrl(currentUrl)) {
+    forwardToStudioPorts(tabId, {
+      kind: 'YT_TAB_LEFT_YOUTUBE',
+      sourceTabId: tabId,
+      url: currentUrl,
+    });
+    return;
+  }
+
+  if (changeInfo.status === 'complete' && currentUrl) {
+    if (isYouTubeHostUrl(currentUrl)) {
+      ensureContentScripts(tabId)
+        .then(() => {
+          forwardToStudioPorts(tabId, {
+            kind: 'YT_TAB_RELOADED',
+            sourceTabId: tabId,
+            url: currentUrl,
+          });
+        })
+        .catch(() => {});
+    } else {
+      forwardToStudioPorts(tabId, {
+        kind: 'YT_TAB_LEFT_YOUTUBE',
+        sourceTabId: tabId,
+        url: currentUrl,
+      });
+    }
+  }
+});
+
 chrome.tabs.onRemoved.addListener((closedTabId) => {
+  studioTabByYtTab.delete(closedTabId);
   const ports = studioPortsByYtTab.get(closedTabId);
   if (ports) {
     forwardToStudioPorts(closedTabId, {
-      kind: 'PLAYER_STATE',
+      kind: 'YT_TAB_CLOSED',
       sourceTabId: closedTabId,
-      state: {
-        tabId: closedTabId,
-        ready: false,
-        title: 'YouTube tab closed',
-        videoId: '',
-        url: '',
-        currentTime: 0,
-        duration: 0,
-        paused: true,
-        playbackRate: 1,
-        videoWidth: 0,
-        videoHeight: 0,
-        currentQuality: 'auto',
-        currentQualityLabel: 'Auto',
-        availableQualities: [],
-        isAd: false,
-        adSkippable: false,
-        isLive: false,
-        obsStreamState: 'idle',
-        previewState: 'idle',
-        activeCodec: '',
-        obsBitrateKbps: 0,
-        obsFps: 0,
-        obsSentWidth: 0,
-        obsSentHeight: 0,
-        obsQualityLimit: 'none',
-      },
     });
   }
 });

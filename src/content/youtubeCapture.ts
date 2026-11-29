@@ -8,6 +8,12 @@ import type {
   QualityOption,
 } from '../shared/messages';
 import {
+  hasVideoSourceChanged,
+  isYouTubeVideoPageUrl,
+  StreamStallWatchdog,
+  type VideoSourceIdentity,
+} from '../shared/streamLifecycle';
+import {
   bitrateForResolution,
   mungeOpusHighQuality,
   mungeSdpBitrate,
@@ -49,15 +55,22 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
   (window as unknown as Record<string, unknown>)[CONTENT_FLAG] = true;
 
   const audioGraphCache = new WeakMap<HTMLVideoElement, AudioSplitGraph>();
-  const captureStreamCache = new WeakMap<HTMLVideoElement, MediaStream>();
+  const captureStreamCache = new WeakMap<
+    HTMLVideoElement,
+    { stream: MediaStream; src: string }
+  >();
+  const stallWatchdog = new StreamStallWatchdog(4);
 
   let currentVideo: CapturableVideoElement | null = null;
   let activeAudioGraph: AudioSplitGraph | null = null;
+  let lastSourceIdentity: VideoSourceIdentity | null = null;
+  let transitionGen = 0;
+  let transitionDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastRecoveryAt = 0;
 
   let pcObs: RTCPeerConnection | null = null;
   let obsDataChannel: RTCDataChannel | null = null;
   let obsVideoSender: RTCRtpSender | null = null;
-  let obsAudioSender: RTCRtpSender | null = null;
   let obsPendingCandidates: RTCIceCandidateInit[] = [];
   let obsStreamState: PlayerStateSnapshot['obsStreamState'] = 'idle';
   let obsStreamingWanted = false;
@@ -97,7 +110,6 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
   let obsQualityLimit = 'none';
   let prevStatsBytes = 0;
   let prevStatsTime = 0;
-  let lastVideoId = '';
   let lastVideoWidth = 0;
   let lastVideoHeight = 0;
 
@@ -340,22 +352,39 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     sendPlayerState();
   }
 
-  function getCachedCaptureStream(video: CapturableVideoElement): MediaStream | null {
+  function getVideoSrc(video: HTMLVideoElement | null): string {
+    return video?.currentSrc || video?.src || '';
+  }
+
+  function getCachedCaptureStream(
+    video: CapturableVideoElement,
+    forceFresh = false
+  ): MediaStream | null {
+    const src = getVideoSrc(video);
     const cached = captureStreamCache.get(video);
-    const existingTrack = cached?.getVideoTracks()[0];
-    if (cached && existingTrack && existingTrack.readyState === 'live') {
-      return cached;
+    const existingTrack = cached?.stream.getVideoTracks()[0];
+    if (
+      !forceFresh &&
+      cached &&
+      cached.src === src &&
+      existingTrack &&
+      existingTrack.readyState === 'live'
+    ) {
+      return cached.stream;
     }
 
     const captureFn = video.captureStream ?? video.mozCaptureStream;
     if (!captureFn) return null;
 
     const fresh = captureFn.call(video);
-    captureStreamCache.set(video, fresh);
+    captureStreamCache.set(video, { stream: fresh, src });
     return fresh;
   }
 
-  function getCleanTracks(video: CapturableVideoElement): {
+  function getCleanTracks(
+    video: CapturableVideoElement,
+    forceFresh = false
+  ): {
     videoTrack: MediaStreamTrack | null;
     audioTrack: MediaStreamTrack | null;
   } {
@@ -366,7 +395,7 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     activeAudioGraph = ensureAudioGraph(video);
     applyAudioGains(0);
 
-    const capturedStream = getCachedCaptureStream(video);
+    const capturedStream = getCachedCaptureStream(video, forceFresh);
     const videoTrack = capturedStream?.getVideoTracks()[0] ?? null;
     if (videoTrack) {
       try {
@@ -375,6 +404,11 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
       } catch {
         // Optional property.
       }
+      videoTrack.onended = () => {
+        if (obsStreamingWanted || (previewWanted && !previewPaused)) {
+          scheduleVideoTransition(200);
+        }
+      };
     }
 
     const audioTrack =
@@ -383,6 +417,41 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
       null;
 
     return { videoTrack, audioTrack };
+  }
+
+  function waitForVideoReady(
+    expectedGen: number,
+    timeoutMs = 10_000
+  ): Promise<CapturableVideoElement | null> {
+    return new Promise((resolve) => {
+      const start = Date.now();
+      let settled = false;
+
+      const finish = (v: CapturableVideoElement | null) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(pollTimer);
+        resolve(v);
+      };
+
+      const check = () => {
+        if (expectedGen !== transitionGen) {
+          finish(null);
+          return;
+        }
+        const v = findActiveVideo();
+        if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && getVideoSrc(v)) {
+          finish(v);
+          return;
+        }
+        if (Date.now() - start >= timeoutMs) {
+          finish(v && getVideoSrc(v) ? v : null);
+        }
+      };
+
+      const pollTimer = setInterval(check, 150);
+      check();
+    });
   }
 
   function getCurrentObsBitrateProfile() {
@@ -497,7 +566,6 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
       pcObs = null;
     }
     obsVideoSender = null;
-    obsAudioSender = null;
     obsStreamState = 'idle';
     activeCodec = '';
     obsBitrateKbps = 0;
@@ -523,8 +591,16 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     previewState = previewPaused ? 'paused' : 'idle';
   }
 
-  async function startObsPeerOffer(): Promise<void> {
-    const video = findActiveVideo();
+  async function startObsPeerOffer(forceFreshCapture = false): Promise<void> {
+    const gen = transitionGen;
+    let video = findActiveVideo();
+    if (!video || video.readyState < 2 || video.videoWidth === 0) {
+      obsStreamState = 'connecting';
+      sendPlayerState();
+      video = await waitForVideoReady(gen, 10_000);
+      if (gen !== transitionGen || !obsStreamingWanted) return;
+    }
+
     if (!video) {
       obsStreamState = 'failed';
       sendPlayerState();
@@ -533,16 +609,37 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     attachVideoListeners(video);
 
     cleanupObsPeer(false);
+    stallWatchdog.reset();
     obsStreamState = 'connecting';
     sendPlayerState();
 
-    const { videoTrack, audioTrack } = getCleanTracks(video);
+    const { videoTrack, audioTrack } = getCleanTracks(video, forceFreshCapture);
     if (!videoTrack) {
-      obsStreamState = 'failed';
-      sendPlayerState();
-      return;
+      // One more wait pass in case MSE just attached and captureStream() returned 0 tracks.
+      const readyVideo = await waitForVideoReady(gen, 4000);
+      if (gen !== transitionGen || !obsStreamingWanted || !readyVideo) {
+        obsStreamState = 'failed';
+        sendPlayerState();
+        return;
+      }
+      const retry = getCleanTracks(readyVideo, true);
+      if (!retry.videoTrack) {
+        obsStreamState = 'failed';
+        sendPlayerState();
+        return;
+      }
+      return startObsPeerOfferWithTracks(readyVideo, retry.videoTrack, retry.audioTrack);
     }
 
+    return startObsPeerOfferWithTracks(video, videoTrack, audioTrack);
+  }
+
+  async function startObsPeerOfferWithTracks(
+    video: CapturableVideoElement,
+    videoTrack: MediaStreamTrack,
+    audioTrack: MediaStreamTrack | null
+  ): Promise<void> {
+    lastSourceIdentity = { videoId: getYouTubeVideoId(), src: getVideoSrc(video) };
     const obsStream = new MediaStream();
     obsStream.addTrack(videoTrack);
     if (audioTrack) {
@@ -584,7 +681,7 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     obsVideoSender = videoTransceiver.sender;
 
     if (audioTrack) {
-      const audioTransceiver = pc.addTransceiver(audioTrack, {
+      pc.addTransceiver(audioTrack, {
         direction: 'sendonly',
         streams: [obsStream],
         sendEncodings: [
@@ -595,7 +692,6 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
           },
         ],
       });
-      obsAudioSender = audioTransceiver.sender;
     }
 
     applyPreferredCodecs(pc);
@@ -627,7 +723,7 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     sendObsSignal({ type: 'offer', sdp: pc.localDescription?.sdp ?? mungedSdp });
   }
 
-  async function startPreviewPeerOffer(): Promise<void> {
+  async function startPreviewPeerOffer(forceFreshCapture = false): Promise<void> {
     if (previewPaused) {
       cleanupPreviewPeer();
       previewState = 'paused';
@@ -635,7 +731,12 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
       return;
     }
 
-    const video = findActiveVideo();
+    const gen = transitionGen;
+    let video = findActiveVideo();
+    if (!video || video.readyState < 2 || video.videoWidth === 0) {
+      video = await waitForVideoReady(gen, 10_000);
+      if (gen !== transitionGen || previewPaused || !previewWanted) return;
+    }
     if (!video) return;
     attachVideoListeners(video);
 
@@ -643,7 +744,7 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     previewState = 'connecting';
     sendPlayerState();
 
-    const { videoTrack } = getCleanTracks(video);
+    const { videoTrack } = getCleanTracks(video, forceFreshCapture);
     if (!videoTrack) {
       previewState = 'idle';
       sendPlayerState();
@@ -747,19 +848,90 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     }
   }
 
-  async function refreshTracksOnActiveVideo(video: CapturableVideoElement): Promise<void> {
-    if (!pcObs && !pcPreview) return;
-    const { videoTrack, audioTrack } = getCleanTracks(video);
-    if (obsVideoSender && videoTrack) {
-      await obsVideoSender.replaceTrack(videoTrack).catch(() => {});
-      await applyObsEncodingParameters();
+  function scheduleVideoTransition(delayMs = 250): void {
+    if (transitionDebounceTimer !== null) {
+      clearTimeout(transitionDebounceTimer);
     }
-    if (obsAudioSender && audioTrack) {
-      await obsAudioSender.replaceTrack(audioTrack).catch(() => {});
+    transitionDebounceTimer = setTimeout(() => {
+      transitionDebounceTimer = null;
+      handleVideoSourceTransition().catch(() => {});
+    }, delayMs);
+  }
+
+  async function handleVideoSourceTransition(): Promise<void> {
+    const gen = ++transitionGen;
+    const onVideoPage = isYouTubeVideoPageUrl(location.href);
+
+    if (!onVideoPage) {
+      lastSourceIdentity = null;
+      if (pcObs) {
+        cleanupObsPeer(true);
+      }
+      if (pcPreview) {
+        cleanupPreviewPeer();
+      }
+      sendPlayerState();
+      return;
     }
-    if (previewVideoSender && videoTrack) {
-      await previewVideoSender.replaceTrack(videoTrack).catch(() => {});
-      await applyPreviewEncodingParameters();
+
+    sendDataChannelMessage({ type: 'reset-buffer' });
+    const readyVideo = await waitForVideoReady(gen, 10_000);
+    if (gen !== transitionGen) return;
+
+    if (!readyVideo) {
+      sendPlayerState();
+      return;
+    }
+
+    attachVideoListeners(readyVideo);
+    lastSourceIdentity = { videoId: getYouTubeVideoId(), src: getVideoSrc(readyVideo) };
+
+    // Renegotiate cleanly with a fresh captureStream() track so Chrome MSE switches
+    // and codec/resolution changes never freeze the OBS Browser Source.
+    if (obsStreamingWanted) {
+      await startObsPeerOffer(true).catch(() => {
+        obsStreamState = 'failed';
+      });
+    }
+    if (gen !== transitionGen) return;
+
+    if (previewWanted && !previewPaused) {
+      await startPreviewPeerOffer(true).catch(() => {});
+    }
+
+    await callPageBridge('getQualityInfo').catch(() => {});
+    sendPlayerState();
+  }
+
+  function checkForSourceChange(): void {
+    const onVideoPage = isYouTubeVideoPageUrl(location.href);
+    const video = findActiveVideo();
+
+    if (!onVideoPage) {
+      if (lastSourceIdentity !== null || pcObs || pcPreview) {
+        scheduleVideoTransition(150);
+      }
+      return;
+    }
+
+    if (video && video !== currentVideo) {
+      attachVideoListeners(video);
+    }
+
+    const nextIdentity: VideoSourceIdentity = {
+      videoId: getYouTubeVideoId(),
+      src: getVideoSrc(video),
+    };
+
+    if (hasVideoSourceChanged(lastSourceIdentity, nextIdentity)) {
+      lastSourceIdentity = nextIdentity;
+      if (obsStreamingWanted || (previewWanted && !previewPaused)) {
+        scheduleVideoTransition(300);
+      } else {
+        callPageBridge('getQualityInfo')
+          .then(() => sendPlayerState())
+          .catch(() => sendPlayerState());
+      }
     }
   }
 
@@ -776,34 +948,45 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
         applyObsEncodingParameters().catch(() => {});
         applyPreviewEncodingParameters().catch(() => {});
       }
+      checkForSourceChange();
       callPageBridge('getQualityInfo')
         .then(() => sendPlayerState())
         .catch(() => sendPlayerState());
     };
 
+    const onSourceLifecycleEvent = () => {
+      checkForSourceChange();
+      if (
+        obsStreamingWanted &&
+        (!pcObs || obsStreamState === 'failed' || obsStreamState === 'idle') &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0
+      ) {
+        scheduleVideoTransition(200);
+      }
+    };
+
     video.addEventListener('play', onMediaEvent);
+    video.addEventListener('playing', onSourceLifecycleEvent);
     video.addEventListener('pause', onMediaEvent);
     video.addEventListener('seeked', onMediaEvent);
     video.addEventListener('ratechange', onMediaEvent);
     video.addEventListener('loadedmetadata', onMediaEvent);
+    video.addEventListener('loadeddata', onSourceLifecycleEvent);
+    video.addEventListener('canplay', onSourceLifecycleEvent);
+    video.addEventListener('emptied', onSourceLifecycleEvent);
+    video.addEventListener('loadstart', onSourceLifecycleEvent);
     video.addEventListener('resize', onMediaEvent);
-
-    refreshTracksOnActiveVideo(video).catch(() => {});
   }
 
   function buildPlayerState(): PlayerStateSnapshot {
-    const video = findActiveVideo();
+    const onVideoPage = isYouTubeVideoPageUrl(location.href);
+    const video = onVideoPage ? findActiveVideo() : null;
     if (video && video !== currentVideo) {
       attachVideoListeners(video);
     }
 
     const videoId = getYouTubeVideoId();
-    if (videoId && videoId !== lastVideoId) {
-      lastVideoId = videoId;
-      sendDataChannelMessage({ type: 'reset-buffer' });
-      callPageBridge('getQualityInfo').catch(() => {});
-    }
-
     const duration = video && Number.isFinite(video.duration) ? video.duration : 0;
     const isLive = Boolean(
       document.querySelector('.ytp-live-badge[disabled]') ||
@@ -811,8 +994,8 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     );
 
     return {
-      ready: Boolean(video),
-      title: getYouTubeTitle(),
+      ready: Boolean(onVideoPage && video),
+      title: onVideoPage ? getYouTubeTitle() : 'Browsing YouTube (waiting for a video)',
       videoId,
       url: location.href,
       currentTime: video?.currentTime ?? 0,
@@ -979,6 +1162,7 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
         }
       });
 
+      let framesEncoded = 0;
       stats.forEach((report) => {
         if (report.type === 'outbound-rtp' && report.kind === 'video') {
           const now = Number(report.timestamp ?? 0);
@@ -993,12 +1177,30 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
           obsSentWidth = Math.round(Number(report.frameWidth ?? 0));
           obsSentHeight = Math.round(Number(report.frameHeight ?? 0));
           obsQualityLimit = String(report.qualityLimitationReason ?? 'none');
+          framesEncoded = Number(report.framesEncoded ?? 0);
           const mime = report.codecId ? codecMap.get(String(report.codecId)) : '';
           if (mime) {
             activeCodec = mime.replace(/^video\//i, '').toUpperCase();
           }
         }
       });
+
+      const activeVideo = findActiveVideo();
+      const senderTrack = obsVideoSender?.track;
+      const shouldRecover = stallWatchdog.observe({
+        streamingWanted: obsStreamingWanted,
+        connected: pcObs?.connectionState === 'connected',
+        videoPaused: activeVideo?.paused ?? true,
+        videoReadyState: activeVideo?.readyState ?? 0,
+        isAd: isAdCurrently,
+        framesEncoded,
+        trackEnded: Boolean(senderTrack && senderTrack.readyState === 'ended'),
+      });
+
+      if (shouldRecover && Date.now() - lastRecoveryAt > 4000) {
+        lastRecoveryAt = Date.now();
+        scheduleVideoTransition(150);
+      }
     } catch {
       // Ignore stats errors during teardown.
     }
@@ -1052,14 +1254,11 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     container.appendChild(btn);
   }
 
-  // Watch #movie_player for ad class toggles & DOM updates.
+  // Watch #movie_player for ad class toggles, video src swaps, and DOM updates.
   const domObserver = new MutationObserver(() => {
     updateAdState();
     injectReactInObsButton();
-    const active = findActiveVideo();
-    if (active && active !== currentVideo) {
-      attachVideoListeners(active);
-    }
+    checkForSourceChange();
   });
 
   if (document.body) {
@@ -1067,23 +1266,34 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ['class'],
+      attributeFilter: ['class', 'src'],
     });
   }
 
   window.addEventListener('yt-navigate-finish', () => {
-    setTimeout(() => {
-      injectReactInObsButton();
-      const active = findActiveVideo();
-      if (active) attachVideoListeners(active);
-      callPageBridge('getQualityInfo')
-        .then(() => sendPlayerState())
-        .catch(() => sendPlayerState());
-    }, 350);
+    injectReactInObsButton();
+    checkForSourceChange();
+    if (obsStreamingWanted || (previewWanted && !previewPaused)) {
+      scheduleVideoTransition(350);
+    } else {
+      setTimeout(() => {
+        callPageBridge('getQualityInfo')
+          .then(() => sendPlayerState())
+          .catch(() => sendPlayerState());
+      }, 350);
+    }
   });
+
+  // Notify Studio cleanly when the YouTube tab is refreshed or navigated away.
+  const notifyUnloading = () => {
+    postToBackground({ kind: 'CONTENT_UNLOADING' });
+  };
+  window.addEventListener('pagehide', notifyUnloading);
+  window.addEventListener('beforeunload', notifyUnloading);
 
   setInterval(() => {
     updateAdState();
+    checkForSourceChange();
     if (obsStreamingWanted || previewWanted) {
       pollObsStats()
         .then(() => sendPlayerState())
@@ -1091,12 +1301,16 @@ if (!(window as unknown as Record<string, unknown>)[CONTENT_FLAG]) {
     }
   }, 500);
 
+  // Announce fresh boot so an open Studio tab immediately re-attaches after a page refresh.
+  postToBackground({ kind: 'CONTENT_READY', url: location.href });
+
   setTimeout(() => {
     injectReactInObsButton();
     const active = findActiveVideo();
     if (active) attachVideoListeners(active);
     callPageBridge('getQualityInfo').catch(() => {});
-  }, 600);
+    postToBackground({ kind: 'CONTENT_READY', url: location.href });
+  }, 500);
 
   chrome.runtime.onMessage.addListener((msg: ExtensionMessage, _sender, sendResponse) => {
     if (msg.kind === 'PING_CONTENT') {

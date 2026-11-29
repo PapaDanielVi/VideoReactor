@@ -77,6 +77,38 @@ export type ExtensionMessage =
       targetTabId: number;
     }
   | {
+      kind: 'OPEN_YOUTUBE_TAB';
+      url: string;
+    }
+  | {
+      kind: 'YT_TAB_OPENED';
+      newTabId: number;
+      url: string;
+    }
+  | {
+      kind: 'CONTENT_READY';
+      sourceTabId?: number;
+      url: string;
+    }
+  | {
+      kind: 'CONTENT_UNLOADING';
+      sourceTabId?: number;
+    }
+  | {
+      kind: 'YT_TAB_RELOADED';
+      sourceTabId: number;
+      url: string;
+    }
+  | {
+      kind: 'YT_TAB_LEFT_YOUTUBE';
+      sourceTabId: number;
+      url: string;
+    }
+  | {
+      kind: 'YT_TAB_CLOSED';
+      sourceTabId: number;
+    }
+  | {
       kind: 'STUDIO_ATTACH';
       targetTabId: number;
     }
